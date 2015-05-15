@@ -1,9 +1,8 @@
 ﻿using System;
 using System.Threading;
-using Microsoft.SPOT;
 using Microsoft.SPOT.Hardware;
 
-namespace TrexController
+namespace Dagu.RobotControllers
 {
     /// <summary>
     /// Pulse width modulation frequency of the dual H bridge.
@@ -40,8 +39,53 @@ namespace TrexController
         Hz31 = 7
     }
 
-    public class Trex
+    /// <summary>
+    /// Nature of the error from command data packet.
+    /// </summary>
+    [Flags]
+    public enum ErrorFlags : byte
     {
+        /// <summary>
+        /// Start byte not received or incorrect data packet size.
+        /// </summary>
+        StartByteError = 1,
+        /// <summary>
+        /// PWM frequency was not 1-7.
+        /// </summary>
+        PwmFrequencyOutOfRange = 2,
+        /// <summary>
+        /// Left or right motor speed was not -255 to +255.
+        /// </summary>
+        MotorSpeedOutOfRange = 4,
+        /// <summary>
+        /// One or more servo positions was not -2400 to +2400.
+        /// </summary>
+        ServoPositionOutOfRange = 8,
+        /// <summary>
+        /// Impact sensitivity not 0-1023.
+        /// </summary>
+        ImpactSensitivityOutOfRange = 16,
+        /// <summary>
+        /// Low battery was not 550 to 3000 (5.5V to 30V).
+        /// </summary>
+        LowBatteryOutOfRange = 32,
+        /// <summary>
+        /// I²C slave address was not 0-127.
+        /// </summary>
+        I2CAddressOutOfRange = 64,
+        /// <summary>
+        /// I²C speed not 0 or 1 (100kHz or 400kHz).
+        /// </summary>
+        I2CSpeedOutOfRange = 128
+    }
+
+    /// <summary>
+    /// T'REX robot controller driver.
+    /// </summary>
+    public class TrexController
+    {
+        #region Packet Indices
+
         private const int CommandStartByte = 0;
         private const int CommandPwmFrequency = 1;
         private const int CommandLeftHi = 2;
@@ -67,22 +111,42 @@ namespace TrexController
         private const int CommandImpactSensitivityLo = 22;
         private const int CommandLowBatteryHi = 23;
         private const int CommandLowBatteryLo = 24;
-        private const int CommandI2cAddress = 25;
+        private const int CommandI2CAddress = 25;
         private const int CommandClockFrequency = 26;
 
-        private const int ClockFrequency100 = 0;
-        private const int ClockFrequency400 = 1;
-        private const byte BrakeOff = 0;
-        private const byte BrakeOn = 1;
+        private const int StatusStartByte = 0;
+        private const int StatusErrorFlags = 1;
+        private const int StatusBatteryVoltageHi = 2;
+        private const int StatusBatteryVoltageLo = 3;
+        private const int StatusLeftCurrentHi = 4;
+        private const int StatusLeftCurrentLo = 5;
+        private const int StatusLeftEncoderHi = 6;
+        private const int StatusLeftEncoderLo = 7;
+        private const int StatusRightCurrentHi = 8;
+        private const int StatusRightCurrentLo = 9;
+        private const int StatusRightEncoderHi = 10;
+        private const int StatusRightEncoderLo = 11;
+        private const int StatusAccelerometerXHi = 12;
+        private const int StatusAccelerometerXLo = 13;
+        private const int StatusAccelerometerYHi = 14;
+        private const int StatusAccelerometerYLo = 15;
+        private const int StatusAccelerometerZHi = 16;
+        private const int StatusAccelerometerZLo = 17;
+        private const int StatusImpactXHi = 18;
+        private const int StatusImpactXLo = 19;
+        private const int StatusImpactYHi = 20;
+        private const int StatusImpactYLo = 21;
+        private const int StatusImpactZHi = 22;
+        private const int StatusImpactZLo = 23;
+
+        #endregion
+
+        #region Defaults
 
         /// <summary>
         /// Default pulse width modulation frequency of the dual H bridge.
         /// </summary>
         public const PwmFrequency DefaultPwmFrequency = PwmFrequency.Hz122;
-        /// <summary>
-        /// Maximum motor speed raw value. Use negative value for a reverse direction.
-        /// </summary>
-        public const short MaximumMotorSpeed = 255;
         /// <summary>
         /// Default I²C address.
         /// </summary>
@@ -96,7 +160,45 @@ namespace TrexController
         /// </summary>
         public const short DefaultImpactSensitivity = 50;
 
+        #endregion
+
+        #region Limits
+
+        /// <summary>
+        /// Maximum motor speed raw value. Use negative value for a reverse direction.
+        /// </summary>
+        public const short MaximumMotorSpeed = 255;
+        /// <summary>
+        /// Maximum servo position value. Use negative value for a reverse direction.
+        /// </summary>
+        public const short MaximumServoPosition = 2400;
+        /// <summary>
+        /// Maximum impact sensitivity.
+        /// </summary>
+        public const ushort MaximumImpactSensitivity = 1023;
+        /// <summary>
+        /// Minimum low battery voltage.
+        /// </summary>
+        public const float MinimumLowBatteryVoltage = 5.5f;
+        /// <summary>
+        /// Maximum low battery voltage.
+        /// </summary>
+        public const float MaximumLowBatteryVoltage = 30f;
+        /// <summary>
+        /// Maximum I²C address.
+        /// </summary>
+        public const byte MaximumI2CAddress = 127;
+
+        #endregion
+
+        private const byte StartByte = 0x0F;
+        private const int ClockFrequency100 = 0;
+        private const int ClockFrequency400 = 1;
+        private const byte BrakeOff = 0;
+        private const byte BrakeOn = 1;
+
         private I2CDevice _controller;
+        private I2CDevice.I2CTransaction[] _commandStatusTransaction;
 
         private const int CommandLength = 27;
         private byte[] _commandBuffer;
@@ -112,21 +214,33 @@ namespace TrexController
         /// Initializes a new instance of the <see cref="Trex"/> class.
         /// </summary>
         /// <param name="address">I²C address of the controller.</param>
-        public Trex(byte address = DefaultAddress)
+        public TrexController(byte address = DefaultAddress)
         {
             _commandBuffer = new byte[CommandLength];
             _statusBuffer = new byte[StatusLength];
 
-            _commandBuffer[CommandStartByte] = 0x0F;
+            _commandBuffer[CommandStartByte] = StartByte;
             _commandBuffer[CommandPwmFrequency] = (byte)DefaultPwmFrequency;
             _commandBuffer[CommandDevibrate] = (byte)(DefaultDevibrate >> 1);
-            _commandBuffer[CommandI2cAddress] = address;
+            _commandBuffer[CommandI2CAddress] = address;
 
-            _controller = new I2CDevice(new I2CDevice.Configuration(address, DefaultI2cFrquency));
+            _controller = new I2CDevice(new I2CDevice.Configuration(address, ClockFrequency100));
 
-            _commandTransaction = new I2CDevice.I2CTransaction[] { I2CDevice.CreateWriteTransaction(_commandBuffer) };
-            _statusTransaction = new I2CDevice.I2CTransaction[] { I2CDevice.CreateReadTransaction(_statusBuffer) };
+            I2CDevice.I2CTransaction write = I2CDevice.CreateWriteTransaction(_commandBuffer);
+            I2CDevice.I2CTransaction read = I2CDevice.CreateReadTransaction(_statusBuffer);
+            _commandTransaction = new I2CDevice.I2CTransaction[] { write };
+            _statusTransaction = new I2CDevice.I2CTransaction[] { read };
+            _commandStatusTransaction = new I2CDevice.I2CTransaction[] { write, read };
         }
+
+        /// <summary>
+        /// Automatically read status from controller on any status property read.
+        /// </summary>
+        public bool AutoReadStatus = true;
+        /// <summary>
+        /// Automatically write command to the controller on any property change.
+        /// </summary>
+        public bool AutoWriteCommand = true;
 
         #region Command
 
@@ -139,7 +253,13 @@ namespace TrexController
         public PwmFrequency PwmFrequency
         {
             get { return (PwmFrequency)_commandBuffer[CommandPwmFrequency]; }
-            set { _commandBuffer[CommandPwmFrequency] = (byte)value; WriteBuffer(); }
+            set
+            {
+                _commandBuffer[CommandPwmFrequency] = (byte)value;
+
+                if (AutoWriteCommand)
+                    WriteCommand();
+            }
         }
 
         /// <summary>
@@ -154,7 +274,13 @@ namespace TrexController
         public short LeftMotorSpeed
         {
             get { return GetShort(_commandBuffer, CommandLeftHi, CommandLeftLo); }
-            set { SetShort(_commandBuffer, CommandLeftHi, CommandLeftLo, value); WriteBuffer(); }
+            set
+            {
+                SetShort(_commandBuffer, CommandLeftHi, CommandLeftLo, value);
+
+                if (AutoWriteCommand)
+                    WriteCommand();
+            }
         }
         /// <summary>
         /// Gets or sets the raw speed value of the right motor.
@@ -168,7 +294,13 @@ namespace TrexController
         public short RightMotorSpeed
         {
             get { return GetShort(_commandBuffer, CommandRightHi, CommandRightLo); }
-            set { SetShort(_commandBuffer, CommandRightHi, CommandRightLo, value); WriteBuffer(); }
+            set
+            {
+                SetShort(_commandBuffer, CommandRightHi, CommandRightLo, value);
+
+                if (AutoWriteCommand)
+                    WriteCommand();
+            }
         }
 
         /// <summary>
@@ -185,7 +317,9 @@ namespace TrexController
             _commandBuffer[CommandRightBrake] = BrakeOff;
             SetShort(_commandBuffer, CommandLeftHi, CommandLeftLo, left);
             SetShort(_commandBuffer, CommandRightHi, CommandRightLo, right);
-            WriteBuffer();   
+
+            if (AutoWriteCommand)
+                WriteCommand();
         }
         /// <summary>
         /// Sets the relative speed of left and right motors simultaneously while turning electronic braking off.
@@ -213,7 +347,11 @@ namespace TrexController
         public bool IsLeftMotorBrakeOn
         {
             get { return _commandBuffer[CommandLeftBrake] != BrakeOff; }
-            set { _commandBuffer[CommandLeftBrake] = value ? BrakeOn : BrakeOff; WriteBuffer(); }
+            set { _commandBuffer[CommandLeftBrake] = value ? BrakeOn : BrakeOff;
+
+                if (AutoWriteCommand)
+                    WriteCommand();
+            }
         }
         /// <summary>
         /// Gets or sets a value indicating whether eletronic braking is turned on the right motor.
@@ -225,7 +363,11 @@ namespace TrexController
         public bool IsRightMotorBrakeOn
         {
             get { return _commandBuffer[CommandRightBrake] != BrakeOff; }
-            set { _commandBuffer[CommandRightBrake] = value ? BrakeOn : BrakeOff; WriteBuffer(); }
+            set { _commandBuffer[CommandRightBrake] = value ? BrakeOn : BrakeOff;
+
+                if (AutoWriteCommand)
+                    WriteCommand();
+            }
         }
 
         /// <summary>
@@ -243,7 +385,9 @@ namespace TrexController
             _commandBuffer[CommandRightBrake] = BrakeOn;
             SetShort(_commandBuffer, CommandLeftHi, CommandLeftLo, left);
             SetShort(_commandBuffer, CommandRightHi, CommandRightLo, right);
-            WriteBuffer();
+
+            if (AutoWriteCommand)
+                WriteCommand();
         }
         /// <summary>
         /// Turns on the electronic braking and sets the relative speed of left and right motors simultaneously.
@@ -276,7 +420,11 @@ namespace TrexController
         public short ServoPosition0
         {
             get { return GetShort(_commandBuffer, CommandServo0Hi, CommandServo0Lo); }
-            set { SetShort(_commandBuffer, CommandServo0Hi, CommandServo0Lo, value); WriteBuffer(); }
+            set { SetShort(_commandBuffer, CommandServo0Hi, CommandServo0Lo, value);
+
+                if (AutoWriteCommand)
+                    WriteCommand();
+            }
         }
         /// <summary>
         /// Gets or sets servo 1 position.
@@ -293,7 +441,11 @@ namespace TrexController
         public short ServoPosition1
         {
             get { return GetShort(_commandBuffer, CommandServo1Hi, CommandServo1Lo); }
-            set { SetShort(_commandBuffer, CommandServo1Hi, CommandServo1Lo, value); WriteBuffer(); }
+            set { SetShort(_commandBuffer, CommandServo1Hi, CommandServo1Lo, value);
+
+                if (AutoWriteCommand)
+                    WriteCommand();
+            }
         }
         /// <summary>
         /// Gets or sets servo 2 position.
@@ -310,7 +462,11 @@ namespace TrexController
         public short ServoPosition2
         {
             get { return GetShort(_commandBuffer, CommandServo2Hi, CommandServo2Lo); }
-            set { SetShort(_commandBuffer, CommandServo2Hi, CommandServo2Lo, value); WriteBuffer(); }
+            set { SetShort(_commandBuffer, CommandServo2Hi, CommandServo2Lo, value);
+
+                if (AutoWriteCommand)
+                    WriteCommand();
+            }
         }
         /// <summary>
         /// Gets or sets servo 3 position.
@@ -327,7 +483,11 @@ namespace TrexController
         public short ServoPosition3
         {
             get { return GetShort(_commandBuffer, CommandServo3Hi, CommandServo3Lo); }
-            set { SetShort(_commandBuffer, CommandServo3Hi, CommandServo3Lo, value); WriteBuffer(); }
+            set { SetShort(_commandBuffer, CommandServo3Hi, CommandServo3Lo, value);
+
+                if (AutoWriteCommand)
+                    WriteCommand();
+            }
         }
         /// <summary>
         /// Gets or sets servo 4 position.
@@ -344,7 +504,11 @@ namespace TrexController
         public short ServoPosition4
         {
             get { return GetShort(_commandBuffer, CommandServo4Hi, CommandServo4Lo); }
-            set { SetShort(_commandBuffer, CommandServo4Hi, CommandServo4Lo, value); WriteBuffer(); }
+            set { SetShort(_commandBuffer, CommandServo4Hi, CommandServo4Lo, value);
+
+                if (AutoWriteCommand)
+                    WriteCommand();
+            }
         }
         /// <summary>
         /// Gets or sets servo 5 position.
@@ -361,7 +525,11 @@ namespace TrexController
         public short ServoPosition5
         {
             get { return GetShort(_commandBuffer, CommandServo5Hi, CommandServo5Lo); }
-            set { SetShort(_commandBuffer, CommandServo5Hi, CommandServo5Lo, value); WriteBuffer(); }
+            set { SetShort(_commandBuffer, CommandServo5Hi, CommandServo5Lo, value);
+
+                if (AutoWriteCommand)
+                    WriteCommand();
+            }
         }
 
         /// <summary>
@@ -379,7 +547,9 @@ namespace TrexController
         {
             SetShort(_commandBuffer, CommandServo0Hi, CommandServo0Lo, position0);
             SetShort(_commandBuffer, CommandServo1Hi, CommandServo1Lo, position1);
-            WriteBuffer();
+
+            if (AutoWriteCommand)
+                WriteCommand();
         }
         /// <summary>
         /// Sets servo positions simultaneously.
@@ -398,7 +568,9 @@ namespace TrexController
             SetShort(_commandBuffer, CommandServo0Hi, CommandServo0Lo, position0);
             SetShort(_commandBuffer, CommandServo1Hi, CommandServo1Lo, position1);
             SetShort(_commandBuffer, CommandServo2Hi, CommandServo2Lo, position2);
-            WriteBuffer();
+
+            if (AutoWriteCommand)
+                WriteCommand();
         }
         /// <summary>
         /// Sets servo positions simultaneously.
@@ -419,7 +591,9 @@ namespace TrexController
             SetShort(_commandBuffer, CommandServo1Hi, CommandServo1Lo, position1);
             SetShort(_commandBuffer, CommandServo2Hi, CommandServo2Lo, position2);
             SetShort(_commandBuffer, CommandServo3Hi, CommandServo3Lo, position3);
-            WriteBuffer();
+
+            if (AutoWriteCommand)
+                WriteCommand();
         }
         /// <summary>
         /// Sets servo positions simultaneously.
@@ -442,7 +616,9 @@ namespace TrexController
             SetShort(_commandBuffer, CommandServo2Hi, CommandServo2Lo, position2);
             SetShort(_commandBuffer, CommandServo3Hi, CommandServo3Lo, position3);
             SetShort(_commandBuffer, CommandServo4Hi, CommandServo4Lo, position4);
-            WriteBuffer();
+
+            if (AutoWriteCommand)
+                WriteCommand();
         }
         /// <summary>
         /// Sets servo positions simultaneously.
@@ -467,7 +643,9 @@ namespace TrexController
             SetShort(_commandBuffer, CommandServo3Hi, CommandServo3Lo, position3);
             SetShort(_commandBuffer, CommandServo4Hi, CommandServo4Lo, position4);
             SetShort(_commandBuffer, CommandServo5Hi, CommandServo5Lo, position5);
-            WriteBuffer();
+
+            if (AutoWriteCommand)
+                WriteCommand();
         }
 
         /// <summary>
@@ -480,7 +658,11 @@ namespace TrexController
         public ushort Devibrate
         {
             get { return (ushort)(_commandBuffer[CommandDevibrate] << 1); }
-            set { _commandBuffer[CommandDevibrate] = (byte)(value >> 1); WriteBuffer(); }
+            set { _commandBuffer[CommandDevibrate] = (byte)(value >> 1);
+
+                if (AutoWriteCommand)
+                    WriteCommand();
+            }
         }
         /// <summary>
         /// Gets or sets the impact sensitivity for accelerometer readings.
@@ -494,10 +676,14 @@ namespace TrexController
         /// The sample code looks for sudden changes in accelerometer readings over a 2 milliseconds period to indicate an impact has occurred.
         /// Adjust the sensitivity to prevent false triggering due to vibration or rough terrain.
         /// </remarks>
-        public short ImpactSensitivity
+        public ushort ImpactSensitivity
         {
-            get { return GetShort(_commandBuffer, CommandImpactSensitivityHi, CommandImpactSensitivityLo); }
-            set { SetShort(_commandBuffer, CommandImpactSensitivityHi, CommandImpactSensitivityLo, value); WriteBuffer(); }
+            get { return (ushort)GetShort(_commandBuffer, CommandImpactSensitivityHi, CommandImpactSensitivityLo); }
+            set { SetShort(_commandBuffer, CommandImpactSensitivityHi, CommandImpactSensitivityLo, (short)value);
+
+                if (AutoWriteCommand)
+                    WriteCommand();
+            }
         }
 
         /// <summary>
@@ -513,7 +699,11 @@ namespace TrexController
         public float LowBateryVoltage
         {
             get { return GetShort(_commandBuffer, CommandLowBatteryHi, CommandLowBatteryLo) / 100f; }
-            set { SetShort(_commandBuffer, CommandLowBatteryHi, CommandLowBatteryLo, (short)(value * 100f)); WriteBuffer(); }
+            set { SetShort(_commandBuffer, CommandLowBatteryHi, CommandLowBatteryLo, (short)(value * 100f));
+
+                if (AutoWriteCommand)
+                    WriteCommand();
+            }
         }
 
         /// <summary>
@@ -521,14 +711,15 @@ namespace TrexController
         /// </summary>
         /// <remarks>
         /// The address is stored in EEPROM memory so it is not forgotten when the power is turned off.
+        /// Setting this property will cause the command to be written to the controller regardless of the <see cref="AutoWriteCommand"/> setting.
         /// </remarks>
-        public byte I2cAddress
+        public byte I2CAddress
         {
-            get { return _commandBuffer[CommandI2cAddress]; }
+            get { return _commandBuffer[CommandI2CAddress]; }
             set
             {
-                _commandBuffer[CommandI2cAddress] = value;
-                WriteBuffer();
+                _commandBuffer[CommandI2CAddress] = value;
+                WriteCommand();
                 _controller.Config = new I2CDevice.Configuration(value, _controller.Config.Address);
             }
         }
@@ -540,14 +731,15 @@ namespace TrexController
         /// </value>
         /// <remarks>
         /// When power is first applied or the controller is reset then the I²C clock frequency will default to 100 kHz.
+        /// Setting this property will cause the command to be written to the controller regardless of the <see cref="AutoWriteCommand"/> setting.
         /// </remarks>
-        public bool IsI2cHighSpeed
+        public bool IsI2CHighSpeed
         {
             get { return _commandBuffer[CommandClockFrequency] != 0; }
             set
             {
                 _commandBuffer[CommandClockFrequency] = (byte)(value ? ClockFrequency400 : ClockFrequency100);
-                WriteBuffer();
+                WriteCommand();
                 _controller.Config = new I2CDevice.Configuration(_controller.Config.Address, value ? 400 : 100);
             }
         }
@@ -557,30 +749,281 @@ namespace TrexController
         /// </summary>
         /// <param name="address">The I²C address of the controller.</param>
         /// <param name="highSpeed">The I²C clock frequency.</param>
-        public void SetI2cConfiguration(byte address, bool highSpeed)
+        /// <remarks>
+        /// Calling this method will cause the command to be written to the controller regardless of the <see cref="AutoWriteCommand"/> setting.
+        /// </remarks>
+        public void SetI2CConfiguration(byte address, bool highSpeed)
         {
-            _commandBuffer[CommandI2cAddress] = address;
+            _commandBuffer[CommandI2CAddress] = address;
             _commandBuffer[CommandClockFrequency] = (byte)(highSpeed ? ClockFrequency400 : ClockFrequency100);
-            WriteBuffer();
+            WriteCommand();
             _controller.Config = new I2CDevice.Configuration(address, highSpeed ? 400 : 100);
         }
 
         #endregion
 
+        #region Status
 
+        /// <summary>
+        /// Gets the error status of last command.
+        /// </summary>
+        public ErrorFlags StatusError
+        {
+            get
+            {
+                if (AutoReadStatus)
+                    _controller.Execute(_statusTransaction, _i2cTimeout);
+
+                return (ErrorFlags)_statusBuffer[StatusErrorFlags];
+            }
+        }
+
+        /// <summary>
+        /// Gets the battery voltage.
+        /// </summary>
+        public float BatteryVoltage
+        {
+            get
+            {
+                if (AutoReadStatus)
+                    _controller.Execute(_statusTransaction, _i2cTimeout);
+
+                return GetShort(_statusBuffer, StatusBatteryVoltageHi, StatusBatteryVoltageLo) / 100f;
+            }
+        }
+
+        /// <summary>
+        /// Gets the current drawn by the left motor.
+        /// </summary>
+        public float LeftMotorCurrent
+        {
+            get
+            {
+                if (AutoReadStatus)
+                    _controller.Execute(_statusTransaction, _i2cTimeout);
+
+                return GetShort(_statusBuffer, StatusLeftCurrentHi, StatusLeftCurrentLo) / 1000f;
+            }
+        }
+        /// <summary>
+        /// Gets the encoder count for the left motor.
+        /// </summary>
+        /// <remarks>
+        /// Optional encoders can be attached to D5 (right) and D6 (left). When the motor speed is positive the encoder counter will increment every time the input changes state.
+        /// If the speed is negative then the counter will decrement when the input changes state.
+        /// Engaging the left brake with the left speed set to 0 will reset the left counter.
+        /// </remarks>
+        public short LeftEncoderCount
+        {
+            get
+            {
+                if (AutoReadStatus)
+                    _controller.Execute(_statusTransaction, _i2cTimeout);
+
+                return GetShort(_statusBuffer, StatusLeftEncoderHi, StatusLeftEncoderLo);
+            }
+        }
+
+        /// <summary>
+        /// Gets the current drawn by the right motor.
+        /// </summary>
+        public float RightMotorCurrent
+        {
+            get
+            {
+                if (AutoReadStatus)
+                    _controller.Execute(_statusTransaction, _i2cTimeout);
+
+                return GetShort(_statusBuffer, StatusRightCurrentHi, StatusRightCurrentLo) / 1000f;
+            }
+        }
+        /// <summary>
+        /// Gets the encoder count for the right motor.
+        /// </summary>
+        /// <remarks>
+        /// Optional encoders can be attached to D5 (right) and D6 (left). When the motor speed is positive the encoder counter will increment every time the input changes state.
+        /// If the speed is negative then the counter will decrement when the input changes state.
+        /// Engaging the right brake with the right speed set to 0 will reset the right counter.
+        /// </remarks>
+        public short RightEncoderCount
+        {
+            get
+            {
+                if (AutoReadStatus)
+                    _controller.Execute(_statusTransaction, _i2cTimeout);
+
+                return GetShort(_statusBuffer, StatusRightEncoderHi, StatusRightEncoderLo);
+            }
+        }
+
+        /// <summary>
+        /// Gets the raw data from the accelerometer and can be used to determine the angle and acceleration of the robot.
+        /// </summary>
+        public short AccelerometerX
+        {
+            get
+            {
+                if (AutoReadStatus)
+                    _controller.Execute(_statusTransaction, _i2cTimeout);
+
+                return GetShort(_statusBuffer, StatusAccelerometerXHi, StatusAccelerometerXLo);
+            }
+        }
+        /// <summary>
+        /// Gets the raw data from the accelerometer and can be used to determine the angle and acceleration of the robot.
+        /// </summary>
+        public short AccelerometerY
+        {
+            get
+            {
+                if (AutoReadStatus)
+                    _controller.Execute(_statusTransaction, _i2cTimeout);
+
+                return GetShort(_statusBuffer, StatusAccelerometerYHi, StatusAccelerometerYLo);
+            }
+        }
+        /// <summary>
+        /// Gets the raw data from the accelerometer and can be used to determine the angle and acceleration of the robot.
+        /// </summary>
+        public short AccelerometerZ
+        {
+            get
+            {
+                if (AutoReadStatus)
+                    _controller.Execute(_statusTransaction, _i2cTimeout);
+
+                return GetShort(_statusBuffer, StatusAccelerometerZHi, StatusAccelerometerZLo);
+            }
+        }
+
+        /// <summary>
+        /// Gets the impact reading from accelerometer.
+        /// </summary>
+        /// <value>
+        /// A significant change in values indicates an impact has occurred. Values of 0 indicate no impact has been detected.
+        /// </value>
+        /// <remarks>
+        /// The sample code reads the accelerometer every 2 milliseconds and compares the old readings to the new readings.
+        /// When an impact is detected the relative change in the X, Y and Z axes are given and further impact detection is disabled for <see cref="Devibrate"/> time to prevent false triggering from chassis vibration. 
+        /// </remarks>
+        public short ImpactX
+        {
+            get
+            {
+                if (AutoReadStatus)
+                    _controller.Execute(_statusTransaction, _i2cTimeout);
+
+                return GetShort(_statusBuffer, StatusImpactXHi, StatusImpactXLo);
+            }
+        }
+        /// <summary>
+        /// Gets the impact reading from accelerometer.
+        /// </summary>
+        /// <value>
+        /// A significant change in values indicates an impact has occurred. Values of 0 indicate no impact has been detected.
+        /// </value>
+        /// <remarks>
+        /// The sample code reads the accelerometer every 2 milliseconds and compares the old readings to the new readings.
+        /// When an impact is detected the relative change in the X, Y and Z axes are given and further impact detection is disabled for <see cref="Devibrate"/> time to prevent false triggering from chassis vibration. 
+        /// </remarks>
+        public short ImpactY
+        {
+            get
+            {
+                if (AutoReadStatus)
+                    _controller.Execute(_statusTransaction, _i2cTimeout);
+
+                return GetShort(_statusBuffer, StatusImpactYHi, StatusImpactYLo);
+            }
+        }
+        /// <summary>
+        /// Gets the impact reading from accelerometer.
+        /// </summary>
+        /// <value>
+        /// A significant change in values indicates an impact has occurred. Values of 0 indicate no impact has been detected.
+        /// </value>
+        /// <remarks>
+        /// The sample code reads the accelerometer every 2 milliseconds and compares the old readings to the new readings.
+        /// When an impact is detected the relative change in the X, Y and Z axes are given and further impact detection is disabled for <see cref="Devibrate"/> time to prevent false triggering from chassis vibration. 
+        /// </remarks>
+        public short ImpactZ
+        {
+            get
+            {
+                if (AutoReadStatus)
+                    _controller.Execute(_statusTransaction, _i2cTimeout);
+
+                return GetShort(_statusBuffer, StatusImpactZHi, StatusImpactZLo);
+            }
+        }
+
+        #endregion
 
         /// <summary>
         /// Gets or sets the timeout in milliseconds for I²C communication with the controller.
         /// </summary>
-        public int I2cTimeout
+        public int I2CTimeout
         {
             get { return _i2cTimeout; }
             set { _i2cTimeout = value; }
         }
 
-        private void WriteBuffer()
+        /// <summary>
+        /// Manually writes the command to the controller.
+        /// </summary>
+        /// <exception cref="InvalidOperationException">Command was refused by the controller.</exception>
+        /// <exception cref="ArgumentOutOfRangeException">At least one of the command parameters were out of the accepted range.</exception>
+        public void WriteCommand()
         {
-            _controller.Execute(_commandTransaction, _i2cTimeout);
+            _controller.Execute(_commandStatusTransaction, _i2cTimeout);
+
+            ErrorFlags status = (ErrorFlags)_statusBuffer[StatusErrorFlags];
+            if (status != 0 && _statusBuffer[StatusStartByte] == StartByte)
+            {
+                if ((status & ErrorFlags.StartByteError) != 0)
+                {
+                    // try again
+                    _controller.Execute(_commandStatusTransaction, _i2cTimeout);
+                    status = (ErrorFlags)_statusBuffer[StatusErrorFlags];
+
+                    if (status == 0)
+                        return;
+
+                    else if ((status & ErrorFlags.StartByteError) != 0)
+                        throw new InvalidOperationException("Command was refused by the controller.");
+                }
+
+                if ((status & ErrorFlags.PwmFrequencyOutOfRange) != 0)
+                    throw new ArgumentOutOfRangeException("PWM frequency was not 1-7.");
+
+                if ((status & ErrorFlags.MotorSpeedOutOfRange) != 0)
+                    throw new ArgumentOutOfRangeException("Left or right motor speed was not -255 to +255.");
+
+                if ((status & ErrorFlags.ServoPositionOutOfRange) != 0)
+                    throw new ArgumentOutOfRangeException("One or more servo positions was not -2400 to +2400.");
+
+                if ((status & ErrorFlags.ImpactSensitivityOutOfRange) != 0)
+                    throw new ArgumentOutOfRangeException("Impact sensitivity not 0-1023.");
+
+                if ((status & ErrorFlags.LowBatteryOutOfRange) != 0)
+                    throw new ArgumentOutOfRangeException("Low battery was not 550 to 3000 (5.5V to 30V).");
+
+                if ((status & ErrorFlags.I2CAddressOutOfRange) != 0)
+                    throw new ArgumentOutOfRangeException("I²C slave address was not 0-127.");
+
+                if ((status & ErrorFlags.I2CSpeedOutOfRange) != 0)
+                    throw new ArgumentOutOfRangeException("I²C speed not 0 or 1 (100kHz or 400kHz)."); // should not happen
+            }
+        }
+
+        /// <summary>
+        /// Manually refreshes the status information.
+        /// </summary>
+        /// <returns>true if the status retrieval was successful; false otherwise.</returns>
+        public bool ReadStatus()
+        {
+            return _controller.Execute(_statusTransaction, _i2cTimeout) == StatusLength &&
+                   _statusBuffer[StatusStartByte] == StartByte;
         }
 
         private static short GetShort(byte[] buffer, int indexHigh, int indexLow)
@@ -593,6 +1036,5 @@ namespace TrexController
             buffer[indexLow] = (byte)unsignedValue;
             buffer[indexHigh] = (byte)(unsignedValue >> 8);
         }
-
     }
 }
