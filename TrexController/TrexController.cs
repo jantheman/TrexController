@@ -223,8 +223,10 @@ namespace Dagu.RobotControllers
             _commandBuffer[CommandPwmFrequency] = (byte)DefaultPwmFrequency;
             _commandBuffer[CommandDevibrate] = (byte)(DefaultDevibrate >> 1);
             _commandBuffer[CommandI2CAddress] = address;
+            _commandBuffer[CommandLowBatteryHi] = 0x02;  // 640
+            _commandBuffer[CommandLowBatteryLo] = 0x80;
 
-            _controller = new I2CDevice(new I2CDevice.Configuration(address, ClockFrequency100));
+            _controller = new I2CDevice(new I2CDevice.Configuration(address, 100));
 
             I2CDevice.I2CTransaction write = I2CDevice.CreateWriteTransaction(_commandBuffer);
             I2CDevice.I2CTransaction read = I2CDevice.CreateReadTransaction(_statusBuffer);
@@ -338,7 +340,7 @@ namespace Dagu.RobotControllers
         }
 
         /// <summary>
-        /// Gets or sets a value indicating whether eletronic braking is turned on the left motor.
+        /// Gets or sets a value indicating whether electronic braking is turned on the left motor.
         /// </summary>
         /// <remarks>
         /// If true, non-zero electronic braking occurs. In brake mode the motor speed controls braking.
@@ -354,7 +356,7 @@ namespace Dagu.RobotControllers
             }
         }
         /// <summary>
-        /// Gets or sets a value indicating whether eletronic braking is turned on the right motor.
+        /// Gets or sets a value indicating whether electronic braking is turned on the right motor.
         /// </summary>
         /// <remarks>
         /// If true, non-zero electronic braking occurs. In brake mode the motor speed controls braking.
@@ -957,6 +959,64 @@ namespace Dagu.RobotControllers
             }
         }
 
+        /// <summary>
+        /// Gets the current drawn by the motors.
+        /// </summary>
+        /// <param name="left">Receives the current drawn by the left motor.</param>
+        /// <param name="right">Receives the current drawn by the right motor.</param>
+        public void GetMotorsCurrent(out float left, out float right)
+        {
+            if (AutoReadStatus)
+                _controller.Execute(_statusTransaction, _i2cTimeout);
+
+            left = GetShort(_statusBuffer, StatusLeftCurrentHi, StatusLeftCurrentLo) / 1000f;
+            right = GetShort(_statusBuffer, StatusRightCurrentHi, StatusRightCurrentLo) / 1000f;
+        }
+        /// <summary>
+        /// Gets the encoder counts for the motors.
+        /// </summary>
+        /// <remarks>
+        /// Optional encoders can be attached to D5 (right) and D6 (left). When the motor speed is positive the encoder counter will increment every time the input changes state.
+        /// If the speed is negative then the counter will decrement when the input changes state.
+        /// Engaging a brake with respective motor speed set to 0 will reset its counter.
+        /// </remarks>
+        public void GetEncoderCounts(out short left, out short right)
+        {
+            if (AutoReadStatus)
+                _controller.Execute(_statusTransaction, _i2cTimeout);
+
+            left = GetShort(_statusBuffer, StatusLeftEncoderHi, StatusLeftEncoderLo);
+            right = GetShort(_statusBuffer, StatusRightEncoderHi, StatusRightEncoderLo);
+        }
+        /// <summary>
+        /// Gets the raw data from the accelerometer and can be used to determine the angle and acceleration of the robot.
+        /// </summary>
+        public void GetAccelerometer(out short x, out short y, out short z)
+        {
+            if (AutoReadStatus)
+                _controller.Execute(_statusTransaction, _i2cTimeout);
+
+            x = GetShort(_statusBuffer, StatusAccelerometerXHi, StatusAccelerometerXLo);
+            y = GetShort(_statusBuffer, StatusAccelerometerYHi, StatusAccelerometerYLo);
+            z = GetShort(_statusBuffer, StatusAccelerometerZHi, StatusAccelerometerZLo);
+        }
+        /// <summary>
+        /// Gets the impact reading from accelerometer.
+        /// </summary>
+        /// <remarks>
+        /// A significant change in values indicates an impact has occurred. Values of 0 indicate no impact has been detected.
+        /// The sample code reads the accelerometer every 2 milliseconds and compares the old readings to the new readings.
+        /// When an impact is detected the relative change in the X, Y and Z axes are given and further impact detection is disabled for <see cref="Devibrate"/> time to prevent false triggering from chassis vibration. 
+        /// </remarks>
+        public void GetImpact(out short x, out short y, out short z)
+        {
+            if (AutoReadStatus)
+                _controller.Execute(_statusTransaction, _i2cTimeout);
+
+            x = GetShort(_statusBuffer, StatusImpactXHi, StatusImpactXLo);
+            y = GetShort(_statusBuffer, StatusImpactYHi, StatusImpactYLo);
+            z = GetShort(_statusBuffer, StatusImpactZHi, StatusImpactZLo);
+        }
         #endregion
 
         /// <summary>
